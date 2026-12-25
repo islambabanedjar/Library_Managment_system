@@ -1,35 +1,46 @@
 
 import re
-import json
 from datetime import date, datetime
-from pathlib import Path
+import sqlite3
+from data.database import get_connection, initialize_database
 
 def load_library(library):
-    books_data = load_data("data/books.json", {})
-    members_data = load_data("data/members.json", {})
-    loans_data = load_data("data/loans.json", [])
+    # initializing the database
+    connection = get_connection()
+
+    try:
+        initialize_database(connection)
+
+        # load the books data from the database
+        books = connection.execute("""
+            SELECT * FROM books
+        """).fetchall()
+
+        # load the members data from database
+        members = connection.execute("""
+            SELECT * FROM members
+        """).fetchall()
+
+        # load the loans data from database
+        loans = connection.execute("""
+            SELECT * FROM loans
+        """).fetchall()
+    finally:
+        connection.close()
 
     library.books = {
-        book_id: dict_to_object(Book, data)
-        for book_id, data in books_data.items()
+        row["book_id"]: book_object(row)
+        for row in books
     }
 
     library.members = {
-        member_id: dict_to_object(
-            Member,
-            data,
-            ("registration_date",)
-        )
-        for member_id, data in members_data.items()
+        row["member_id"]: member_object(row)
+        for row in members
     }
 
     library.loans = [
-        dict_to_object(
-            Loan,
-            data,
-            ("borrow_date", "due_date", "return_date")
-        )
-        for data in loans_data
+        loan_object(row)
+        for row in loans
     ]
 
 # =========================
@@ -87,10 +98,9 @@ class Book:
 # =========================
 
 class Member:
-    def __init__(self, number_id, full_name, email, phone,
-                 registration_date, is_active=True):
+    def __init__(self, member_id, full_name, email, phone, registration_date, is_active=True):
 
-        self.number_id = number_id
+        self.member_id = member_id
         self.full_name = full_name
         self.email = email
         self.phone = phone
@@ -98,7 +108,7 @@ class Member:
         self.is_active = is_active
 
     def display_info(self):
-        print(f"Number ID: {self.number_id}")
+        print(f"Member ID: {self.member_id}")
         print(f"Full Name: {self.full_name}")
         print(f"Email: {self.email}")
         print(f"Phone Number: {self.phone}")
@@ -112,10 +122,14 @@ class Member:
         self.is_active = False
 
     def update_email(self, new_email):
-        if not validate_email(new_email):
+        if not isinstance(new_email, str):
             return False
 
-        self.email = new_email
+        normalized_email = new_email.strip().lower()
+        if not validate_email(normalized_email):
+            return False
+
+        self.email = normalized_email
         return True
 
 
@@ -134,11 +148,13 @@ class Loan:
         self.due_date = due_date
         self.return_date = return_date
 
+
     def mark_as_returned(self, return_date=None):
         if self.return_date is not None:
             return False
 
-        return_date = return_date or date.today()
+        if return_date is None:
+            return_date = date.today()
 
         if isinstance(return_date, datetime) or not isinstance(return_date, date):
             return False
@@ -153,14 +169,54 @@ class Loan:
         return self.return_date is None
 
     def is_overdue(self, today=None):
-        today = today or date.today()
+        if today is None:
+            today = date.today()
 
         return (
             self.is_active()
             and today > self.due_date
         )
 
+# =================================
+# Converting data to objects
+# =================================
 
+def book_object(book):
+    return Book (
+        book_id = book["book_id"],
+        title = book["title"],
+        author = book["author"],
+        category = book["category"],
+        isbn = book["isbn"],
+        publication_year = book["publication_year"],
+        total_copies = book["total_copies"],
+        available_copies= book["available_copies"],
+    )
+
+def member_object(member):
+    return Member (
+        member_id = member["member_id"],
+        full_name = member["full_name"],
+        email = member["email"],
+        phone = member["phone"],
+        registration_date = date.fromisoformat(member["registration_date"]),
+        is_active = bool(member["is_active"]),
+    )
+
+def loan_object(loans):
+    return_date = (
+        date.fromisoformat(loans["return_date"])
+        if loans["return_date"] is not None
+        else None
+    )
+    return Loan (
+        loan_id = loans["loan_id"],
+        book_id = loans["book_id"],
+        member_id = loans["member_id"],
+        borrow_date = date.fromisoformat(loans["borrow_date"]),
+        due_date = date.fromisoformat(loans["due_date"]),
+        return_date = return_date
+    )
 # =========================
 # Validation Functions
 # =========================
@@ -176,13 +232,23 @@ def validate_book_data(book, books):
     if book.book_id in books:
         return False
 
-    if not book.title.strip() or not book.author.strip():
+    if (
+        not isinstance(book.title, str)
+        or not isinstance(book.author, str)
+        or not book.title.strip()
+        or not book.author.strip()
+    ):
         return False
 
-    if not book.category.strip():
+    if not isinstance(book.category, str) or not book.category.strip():
         return False
 
-    if not book.isbn.strip() or len(book.isbn) not in (10, 13):
+    if (
+        not isinstance(book.isbn, str)
+        or not book.isbn.strip()
+        or any(ch.isspace() for ch in book.isbn)
+        or len(book.isbn) not in (10, 13)
+    ):
         return False
 
     # ISBN-10 may end with X (or x) as its check character.
@@ -194,10 +260,19 @@ def validate_book_data(book, books):
     elif not book.isbn.isdigit():
         return False
 
+    if isinstance(book.publication_year, bool) or not isinstance(book.publication_year, int):
+        return False
+
     if book.publication_year <= 0 or book.publication_year > date.today().year:
         return False
 
+    if isinstance(book.total_copies, bool) or not isinstance(book.total_copies, int):
+        return False
+
     if book.total_copies <= 0:
+        return False
+
+    if isinstance(book.available_copies, bool) or not isinstance(book.available_copies, int):
         return False
 
     if not (0 <= book.available_copies <= book.total_copies):
@@ -217,31 +292,38 @@ def validate_email(email):
 
 def validate_member_data(member, members):
     if (
-        not isinstance(member.number_id, str)
-        or len(member.number_id) != 10
-        or any(ch.isspace() for ch in member.number_id)
+        not isinstance(member.member_id, str)
+        or len(member.member_id) != 10
+        or any(ch.isspace() for ch in member.member_id)
     ):
         return False
 
-    if member.number_id in members:
+    if member.member_id in members:
         return False
 
-    if not member.full_name.strip():
+    if not isinstance(member.full_name, str) or not member.full_name.strip():
         return False
 
     if not validate_email(member.email):
         return False
 
-    if not member.phone.strip() or len(member.phone) != 10:
+    if (
+        not isinstance(member.phone, str)
+        or not member.phone.strip()
+        or len(member.phone) != 10
+    ):
         return False
 
     if not member.phone.isdigit():
         return False
 
-    if not isinstance(member.registration_date, date):
+    if isinstance(member.registration_date, datetime) or not isinstance(member.registration_date, date):
         return False
 
     if member.registration_date > date.today():
+        return False
+
+    if not isinstance(member.is_active, bool):
         return False
 
     return True
@@ -285,30 +367,134 @@ class Library:
             print("Invalid book data.")
             return False
 
+        connection = get_connection()
+        try:
+            with connection:
+                connection.execute("""
+                    INSERT INTO books (
+                        book_id, title, author, category,
+                        isbn, publication_year, total_copies, available_copies
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    new_book.book_id,
+                    new_book.title,
+                    new_book.author,
+                    new_book.category,
+                    new_book.isbn,
+                    new_book.publication_year,
+                    new_book.total_copies,
+                    new_book.available_copies,
+                ))
+        except sqlite3.IntegrityError as error:
+            message = str(error).lower()
+            if "isbn" in message:
+                print("This ISBN already exists.")
+            elif "book_id" in message:
+                print("This book ID already exists.")
+            else:
+                print(f"Database integrity error: {error}")
+            return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
+
         self.books[book_id] = new_book
         print("The book has been added.")
         return True
 
-    def remove_book(self, book_id):
-        if book_id not in self.books:
-            print("Book not found.")
+    def add_book_copies(self, book_id, quantity):
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+            print("Quantity must be a positive integer.")
             return False
 
-        for current_loan in self.loans:
-            if current_loan.book_id == book_id and current_loan.is_active():
-                print("Cannot remove a book with an active loan.")
-                return False
+        connection = get_connection()
+        try:
+            with connection:
+                cursor = connection.execute("""
+                    UPDATE books
+                    SET total_copies = total_copies + ?,
+                        available_copies = available_copies + ?
+                    WHERE book_id = ?
+                """, (quantity, quantity, book_id))
+                if cursor.rowcount != 1:
+                    print("Book not found.")
+                    return False
 
-        del self.books[book_id]
+                updated_book_row = connection.execute("""
+                    SELECT * FROM books WHERE book_id = ?
+                """, (book_id,)).fetchone()
+                if updated_book_row is None:
+                    raise RuntimeError("Could not reload updated book.")
+        except RuntimeError as error:
+            print(error)
+            return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
+
+        self.books[book_id] = book_object(updated_book_row)
+        print(f"{quantity} copies added successfully.")
+        return True
+
+    def remove_book(self, book_id):
+        connection = get_connection()
+        try:
+            with connection:
+                existing_book = connection.execute("""
+                    SELECT book_id FROM books WHERE book_id = ?
+                """, (book_id,)).fetchone()
+                if existing_book is None:
+                    print("Book not found.")
+                    return False
+
+                existing_loan = connection.execute("""
+                    SELECT loan_id FROM loans WHERE book_id = ? LIMIT 1
+                """, (book_id,)).fetchone()
+                if existing_loan is not None:
+                    print("Cannot remove a book with loan history.")
+                    return False
+
+                cursor = connection.execute("""
+                    DELETE FROM books WHERE book_id = ?
+                """, (book_id,))
+                if cursor.rowcount != 1:
+                    print("Book not found.")
+                    return False
+        except sqlite3.IntegrityError:
+            print("Cannot remove a book referenced by existing loan records.")
+            return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
+
+        self.books.pop(book_id, None)
         print("Book removed successfully.")
         return True
 
     def search_book(self, book_id):
-        if book_id not in self.books:
+        connection = get_connection()
+        try:
+            row = connection.execute("""
+                SELECT * FROM books WHERE book_id = ?
+            """, (book_id,)).fetchone()
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
+
+        if row is None:
             print("Book not found.")
             return False
 
-        self.books[book_id].display_info()
+        book_object(row).display_info()
         return True
 
     def register_member(self):
@@ -319,7 +505,7 @@ class Library:
             return False
 
         full_name = input("Full name: ").strip()
-        email = input("Email: ").strip()
+        email = input("Email: ").strip().lower()
         phone = input("Phone number: ").strip()
 
         try:
@@ -338,37 +524,82 @@ class Library:
             print("Invalid member data.")
             return False
 
+        connection = get_connection()
+        try:
+            with connection:
+                existing_email = connection.execute("""
+                    SELECT member_id FROM members WHERE LOWER(email) = ? LIMIT 1
+                """, (new_member.email,)).fetchone()
+                if existing_email is not None:
+                    print("This email is already registered.")
+                    return False
+
+                connection.execute("""
+                    INSERT INTO members (
+                        member_id, full_name, email,
+                        phone, registration_date, is_active
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    new_member.member_id,
+                    new_member.full_name,
+                    new_member.email,
+                    new_member.phone,
+                    new_member.registration_date.isoformat(),
+                    1 if new_member.is_active else 0,
+                ))
+        except sqlite3.IntegrityError as error:
+            message = str(error).lower()
+            if "email" in message:
+                print("This email is already registered.")
+            elif "member_id" in message:
+                print("This member ID is already registered.")
+            else:
+                print(f"Database integrity error: {error}")
+            return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
+
         self.members[member_id] = new_member
         print("Member registered successfully.")
         return True
 
     def borrow_book(self, member_id, book_id):
-        if member_id not in self.members:
-            print("Member not found.")
-            return False
+        connection = get_connection()
+        try:
+            current_member = connection.execute("""
+                SELECT * FROM members WHERE member_id = ?
+            """, (member_id,)).fetchone()
+            if current_member is None:
+                print("Member not found.")
+                return False
 
-        if book_id not in self.books:
-            print("Book not found.")
-            return False
+            if not current_member["is_active"]:
+                print("Your membership is inactive.")
+                return False
 
-        current_member = self.members[member_id]
-        current_book = self.books[book_id]
+            current_book = connection.execute("""
+                SELECT * FROM books WHERE book_id = ?
+            """, (book_id,)).fetchone()
+            if current_book is None:
+                print("Book not found.")
+                return False
 
-        if not current_member.is_active:
-            print("Your membership is inactive.")
+            if current_book["available_copies"] <= 0:
+                print("No available copies.")
+                return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
             return False
-
-        if current_book.available_copies <= 0:
-            print("No available copies.")
-            return False
+        finally:
+            connection.close()
 
         loan_id = input("Loan ID: ").strip()
-        if not loan_id:
-            print("Loan ID cannot be empty.")
-            return False
-
-        if any(loan.loan_id == loan_id for loan in self.loans):
-            print("This loan ID already exists.")
+        if not loan_id or any(ch.isspace() for ch in loan_id):
+            print("Loan ID must be non-empty and contain no whitespace.")
             return False
 
         try:
@@ -385,184 +616,313 @@ class Library:
             print("Due date must be after the borrow date.")
             return False
 
-        if not current_book.borrow_copy():
-            print("Could not borrow this book.")
+        connection = get_connection()
+        try:
+            with connection:
+                member_row = connection.execute("""
+                    SELECT is_active FROM members WHERE member_id = ?
+                """, (member_id,)).fetchone()
+                if member_row is None:
+                    print("Member not found.")
+                    return False
+                if not member_row["is_active"]:
+                    print("Your membership is inactive.")
+                    return False
+
+                book_row = connection.execute("""
+                    SELECT available_copies FROM books WHERE book_id = ?
+                """, (book_id,)).fetchone()
+                if book_row is None:
+                    print("Book not found.")
+                    return False
+                if book_row["available_copies"] <= 0:
+                    print("No available copies.")
+                    return False
+
+                connection.execute("""
+                    INSERT INTO loans (
+                        loan_id, book_id, member_id,
+                        borrow_date, due_date, return_date
+                    )
+                    VALUES (?, ?, ?, ?, ?, NULL)
+                """, (
+                    loan_id,
+                    book_id,
+                    member_id,
+                    borrow_date.isoformat(),
+                    due_date.isoformat(),
+                ))
+
+                cursor = connection.execute("""
+                    UPDATE books
+                    SET available_copies = available_copies - 1
+                    WHERE book_id = ? AND available_copies > 0
+                """, (book_id,))
+                if cursor.rowcount != 1:
+                    raise RuntimeError("Could not borrow this book.")
+
+                updated_book_row = connection.execute("""
+                    SELECT * FROM books WHERE book_id = ?
+                """, (book_id,)).fetchone()
+                created_loan_row = connection.execute("""
+                    SELECT * FROM loans WHERE loan_id = ?
+                """, (loan_id,)).fetchone()
+                if updated_book_row is None or created_loan_row is None:
+                    raise RuntimeError("Could not reload loan or book data.")
+        except sqlite3.IntegrityError as error:
+            message = str(error).lower()
+            if "loan_id" in message:
+                print("This loan ID already exists.")
+            else:
+                print(f"Database integrity error: {error}")
             return False
+        except RuntimeError as error:
+            print(error)
+            return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
 
-        new_loan = Loan(
-            loan_id,
-            book_id,
-            member_id,
-            borrow_date,
-            due_date
-        )
+        self.books[book_id] = book_object(updated_book_row)
+        new_loan = loan_object(created_loan_row)
+        for index, current_loan in enumerate(self.loans):
+            if current_loan.loan_id == loan_id:
+                self.loans[index] = new_loan
+                break
+        else:
+            self.loans.append(new_loan)
 
-        self.loans.append(new_loan)
         print("The book has been successfully loaned out.")
         return True
 
     def return_book(self, loan_id):
-        for current_loan in self.loans:
+        connection = get_connection()
+        try:
+            with connection:
+                loan_row = connection.execute("""
+                    SELECT * FROM loans WHERE loan_id = ?
+                """, (loan_id,)).fetchone()
 
-            if current_loan.loan_id == loan_id:
+                if loan_row is None:
+                    print("Loan not found.")
+                    return False
 
-                if not current_loan.is_active():
+                if loan_row["return_date"] is not None:
                     print("This book has already been returned.")
                     return False
 
-                current_book = self.books.get(current_loan.book_id)
+                book_row = connection.execute("""
+                    SELECT * FROM books WHERE book_id = ?
+                """, (loan_row["book_id"],)).fetchone()
 
-                if current_book is None:
+                if book_row is None:
                     print("The book record could not be found.")
                     return False
 
-                if not current_book.return_copy():
-                    print("Could not return this copy.")
-                    return False
-
-                if not current_loan.mark_as_returned():
-                    # Keep the book's copy count unchanged if the loan
-                    # cannot be marked as returned.
-                    current_book.available_copies -= 1
+                return_date = date.today()
+                borrow_date = date.fromisoformat(loan_row["borrow_date"])
+                if return_date < borrow_date:
                     print("Could not record the return date.")
                     return False
 
-                print("The book has been returned.")
-                return True
+                loan_cursor = connection.execute("""
+                    UPDATE loans
+                    SET return_date = ?
+                    WHERE loan_id = ? AND return_date IS NULL
+                """, (return_date.isoformat(), loan_id))
+                if loan_cursor.rowcount != 1:
+                    raise RuntimeError("Could not record the return date.")
 
-        print("Loan not found.")
-        return False
+                book_cursor = connection.execute("""
+                    UPDATE books
+                    SET available_copies = available_copies + 1
+                    WHERE book_id = ? AND available_copies < total_copies
+                """, (loan_row["book_id"],))
+                if book_cursor.rowcount != 1:
+                    raise RuntimeError("Could not return this copy.")
+
+                updated_loan_row = connection.execute("""
+                    SELECT * FROM loans WHERE loan_id = ?
+                """, (loan_id,)).fetchone()
+                updated_book_row = connection.execute("""
+                    SELECT * FROM books WHERE book_id = ?
+                """, (loan_row["book_id"],)).fetchone()
+                if updated_loan_row is None or updated_book_row is None:
+                    raise RuntimeError("Could not reload loan or book data.")
+        except sqlite3.IntegrityError as error:
+            print(f"Database integrity error: {error}")
+            return False
+        except RuntimeError as error:
+            print(error)
+            return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
+
+        updated_loan = loan_object(updated_loan_row)
+        for index, current_loan in enumerate(self.loans):
+            if current_loan.loan_id == loan_id:
+                self.loans[index] = updated_loan
+                break
+        else:
+            self.loans.append(updated_loan)
+
+        self.books[updated_loan.book_id] = book_object(updated_book_row)
+
+        print("The book has been returned.")
+        return True
 
     def search_member(self, member_id):
-        if member_id not in self.members:
+        connection = get_connection()
+        try:
+            row = connection.execute("""
+                SELECT * FROM members WHERE member_id = ?
+            """, (member_id,)).fetchone()
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
+
+        if row is None:
             print("Member not found.")
             return False
 
-        self.members[member_id].display_info()
+        member_object(row).display_info()
         return True
 
     def remove_member(self, member_id):
-        if member_id not in self.members:
-            print("Member not found.")
+        connection = get_connection()
+        try:
+            with connection:
+                existing_member = connection.execute("""
+                    SELECT member_id FROM members WHERE member_id = ?
+                """, (member_id,)).fetchone()
+                if existing_member is None:
+                    print("Member not found.")
+                    return False
+
+                existing_loan = connection.execute("""
+                    SELECT loan_id FROM loans WHERE member_id = ? LIMIT 1
+                """, (member_id,)).fetchone()
+                if existing_loan is not None:
+                    print("Cannot remove a member with loan history.")
+                    return False
+
+                cursor = connection.execute("""
+                    DELETE FROM members WHERE member_id = ?
+                """, (member_id,))
+                if cursor.rowcount != 1:
+                    print("Member not found.")
+                    return False
+        except sqlite3.IntegrityError:
+            print("Cannot remove a member referenced by existing loan records.")
             return False
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return False
+        finally:
+            connection.close()
 
-        for loan in self.loans:
-            if loan.member_id == member_id and loan.is_active():
-                print("Cannot remove a member with active loans.")
-                return False
-
-        del self.members[member_id]
+        self.members.pop(member_id, None)
         print("Member removed successfully.")
         return True
 
     def display_books(self):
-        if not self.books:
+        connection = get_connection()
+        try:
+            rows = connection.execute("""
+                SELECT * FROM books
+            """).fetchall()
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return
+        finally:
+            connection.close()
+
+        if not rows:
             print("No books available.")
             return
 
-        for book in self.books.values():
-            book.display_info()
+        for row in rows:
+            book_object(row).display_info()
             print("-" * 30)
 
     def display_members(self):
-        if not self.members:
+        connection = get_connection()
+        try:
+            rows = connection.execute("""
+                SELECT * FROM members
+            """).fetchall()
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return
+        finally:
+            connection.close()
+
+        if not rows:
             print("No members registered.")
             return
 
-        for member in self.members.values():
-            member.display_info()
+        for row in rows:
+            member_object(row).display_info()
             print("-" * 30)
 
     def display_active_loans(self):
-        found_active_loan = False
+        connection = get_connection()
+        try:
+            rows = connection.execute("""
+                SELECT * FROM loans
+                WHERE return_date IS NULL
+                ORDER BY due_date
+            """).fetchall()
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return
+        finally:
+            connection.close()
 
-        for loan in self.loans:
-            if loan.is_active():
-                found_active_loan = True
-                print(f"Loan ID: {loan.loan_id}")
-                print(f"Book ID: {loan.book_id}")
-                print(f"Member ID: {loan.member_id}")
-                print(f"Borrow date: {loan.borrow_date}")
-                print(f"Due date: {loan.due_date}")
-                print("-" * 30)
-
-        if not found_active_loan:
+        if not rows:
             print("No active loans.")
+            return
+
+        for row in rows:
+            loan = loan_object(row)
+            print(f"Loan ID: {loan.loan_id}")
+            print(f"Book ID: {loan.book_id}")
+            print(f"Member ID: {loan.member_id}")
+            print(f"Borrow date: {loan.borrow_date}")
+            print(f"Due date: {loan.due_date}")
+            print("-" * 30)
 
     def display_overdue_loans(self):
-        found_overdue_loan = False
+        today = date.today().isoformat()
+        connection = get_connection()
+        try:
+            rows = connection.execute("""
+                SELECT * FROM loans
+                WHERE return_date IS NULL AND due_date < ?
+                ORDER BY due_date
+            """, (today,)).fetchall()
+        except sqlite3.Error as error:
+            print(f"Database error: {error}")
+            return
+        finally:
+            connection.close()
 
-        for loan in self.loans:
-            if loan.is_overdue():
-                found_overdue_loan = True
-                print(f"Loan ID: {loan.loan_id}")
-                print(f"Book ID: {loan.book_id}")
-                print(f"Member ID: {loan.member_id}")
-                print(f"Due date: {loan.due_date}")
-                print("-" * 30)
-
-        if not found_overdue_loan:
+        if not rows:
             print("No overdue loans.")
+            return
 
+        for row in rows:
+            loan = loan_object(row)
+            print(f"Loan ID: {loan.loan_id}")
+            print(f"Book ID: {loan.book_id}")
+            print(f"Member ID: {loan.member_id}")
+            print(f"Due date: {loan.due_date}")
+            print("-" * 30)
 
-# =========================
-# JSON Functions
-# =========================
-
-def load_data(file_name, default):
-    try:
-        with open(file_name, "r", encoding="utf-8") as file:
-            return json.load(file)
-
-    except FileNotFoundError:
-        return default
-
-    except json.JSONDecodeError as error:
-        raise ValueError(f"Invalid JSON data in {file_name}.") from error
-
-
-def convert_to_dict(obj):
-    data = obj.__dict__.copy()
-
-    for key, value in data.items():
-        if isinstance(value, date):
-            data[key] = value.isoformat()
-
-    return data
-
-
-def save_data(data, file_name):
-    Path(file_name).parent.mkdir(parents=True, exist_ok=True)
-    with open(file_name, "w", encoding="utf-8") as file:
-        json.dump(data, file, indent=4, ensure_ascii=False)
-
-
-def dict_to_object(class_type, data, date_fields=()):
-    data = data.copy()
-
-    for field in date_fields:
-        if data.get(field) is not None:
-            data[field] = date.fromisoformat(data[field])
-
-    return class_type(**data)
-
-
-def save_library(library):
-    books_data = {
-        book_id: convert_to_dict(book)
-        for book_id, book in library.books.items()
-    }
-
-    members_data = {
-        member_id: convert_to_dict(member)
-        for member_id, member in library.members.items()
-    }
-
-    loans_data = [
-        convert_to_dict(loan)
-        for loan in library.loans
-    ]
-
-    save_data(books_data, "data/books.json")
-    save_data(members_data, "data/members.json")
-    save_data(loans_data, "data/loans.json")

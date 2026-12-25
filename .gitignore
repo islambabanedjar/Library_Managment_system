@@ -1,6 +1,12 @@
 __pycache__/
 *.py[cod]
+*$py.class
+.pytest_cache/
 .venv/
 venv/
 .env
 data/*.json
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
